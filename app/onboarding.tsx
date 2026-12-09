@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 import {
   View, Text, StyleSheet, SafeAreaView, ScrollView, TouchableOpacity,
-  TextInput, Alert, ActivityIndicator, Image,
+  TextInput, ActivityIndicator, Image,
 } from 'react-native'
 import * as ImagePicker from 'expo-image-picker'
 import { manipulateAsync, SaveFormat } from 'expo-image-manipulator'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { useRouter } from 'expo-router'
 import { useAuth } from '../lib/auth'
+import { useAlert } from '../components/CustomAlert'
 import { driverApi } from '../lib/api'
 import { COLORS } from '../constants'
 
@@ -39,6 +40,11 @@ const compressForUpload = async (uri: string) => {
 
 export default function OnboardingScreen() {
   const { refresh, user } = useAuth()
+  const { alert } = useAlert()
+  // Inline, not a popup — 2026-12-09: validation/process errors should read as
+  // red text in the form itself, not force a tap-to-dismiss interruption. Shown
+  // at the top of whichever step is active, cleared on step change or retry.
+  const [stepError, setStepError] = useState('')
   // Scoped per-account — AsyncStorage is device-wide, and a shared/test device with
   // multiple drivers logging in and out must never show one person's draft to another.
   const draftKey = user?.id ? `${DRAFT_KEY}_${user.id}` : null
@@ -117,11 +123,14 @@ export default function OnboardingScreen() {
     onFields: (fields: any, documentUrl: string) => void,
   ) => {
     setExtracting(true)
+    setStepError('')
     try {
       const { data } = await driverApi.extractDocument(documentType, uri, 'image/jpeg')
       onFields(data.data.fields, data.data.document_url)
     } catch (err: any) {
-      Alert.alert(
+      // This is a genuine fork (retry vs. reshoot), not just an error to read —
+      // keeping it as a dialog is the right call here, not an inline banner.
+      alert(
         "Couldn't process that",
         err.response?.data?.message || 'Check your connection and try again.',
         [
@@ -145,9 +154,10 @@ export default function OnboardingScreen() {
       ? await ImagePicker.requestCameraPermissionsAsync()
       : await ImagePicker.requestMediaLibraryPermissionsAsync()
     if (!perm.granted) {
-      Alert.alert('Permission needed', `Allow access to your ${fromCamera ? 'camera' : 'photos'} to continue.`)
+      setStepError(`Allow access to your ${fromCamera ? 'camera' : 'photos'} in your phone's settings to continue.`)
       return
     }
+    setStepError('')
 
     const result = fromCamera
       ? await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.8 })
@@ -166,7 +176,7 @@ export default function OnboardingScreen() {
       if (fields?.id_number) setIdNumber(fields.id_number)
       if (fields?.license_expiry) setLicenseExpiry(fields.license_expiry)
       if (!fields?.license_number && !fields?.id_number && !fields?.license_expiry) {
-        Alert.alert("Couldn't read this clearly", 'Please check the fields below and fill in anything missing.')
+        setStepError("Couldn't read this clearly — check the fields below and fill in anything missing.")
       }
     })
 
@@ -180,33 +190,35 @@ export default function OnboardingScreen() {
       if (fields?.color) setColor(fields.color)
       if (fields?.vin) setVin(fields.vin)
       if (!fields?.registration_number && !fields?.make && !fields?.model) {
-        Alert.alert("Couldn't read this clearly", 'Please check the fields below and fill in anything missing.')
+        setStepError("Couldn't read this clearly — check the fields below and fill in anything missing.")
       }
     })
 
   const continueFromLicense = () => {
     if (!licenseNumber.trim() || !idNumber.trim() || !licenseExpiry.trim()) {
-      Alert.alert('Missing info', 'License number, ID number and license expiry are all required.')
+      setStepError('License number, ID number and license expiry are all required.')
       return
     }
     if (!isValidDateString(licenseExpiry.trim())) {
-      Alert.alert('Invalid date', 'License expiry must be in YYYY-MM-DD format, e.g. 2028-06-15.')
+      setStepError('License expiry must be in YYYY-MM-DD format, e.g. 2028-06-15.')
       return
     }
+    setStepError('')
     setStep('vehicle')
   }
 
   const continueFromVehicle = async () => {
     if (!regNumber.trim() || !make.trim() || !model.trim() || !year.trim() || !color.trim() || !capacity.trim()) {
-      Alert.alert('Missing info', 'Registration number, make, model, year, color and seat capacity are all required.')
+      setStepError('Registration number, make, model, year, color and seat capacity are all required.')
       return
     }
     const cap = parseInt(capacity, 10)
     if (isNaN(cap) || cap < 2 || cap > 35) {
-      Alert.alert('Invalid capacity', 'Seat capacity must be between 2 and 35.')
+      setStepError('Seat capacity must be between 2 and 35.')
       return
     }
 
+    setStepError('')
     setSaving(true)
     try {
       const profileFd = new FormData()
@@ -231,7 +243,7 @@ export default function OnboardingScreen() {
       // layout would redirect straight to the tabs, skipping the bank step below.
       setStep('bank')
     } catch (err: any) {
-      Alert.alert('Error', err.response?.data?.message || 'Could not complete setup — please try again.')
+      setStepError(err.response?.data?.message || 'Could not complete setup — please try again.')
     } finally {
       setSaving(false)
     }
@@ -245,9 +257,10 @@ export default function OnboardingScreen() {
 
   const saveBankAndFinish = async () => {
     if (!bankName.trim() || !accountNumber.trim() || !accountHolder.trim()) {
-      Alert.alert('Missing info', 'Fill in all three fields, or tap "Skip for now" instead.')
+      setStepError('Fill in all three fields, or tap "Skip for now" instead.')
       return
     }
+    setStepError('')
     setSaving(true)
     try {
       const fd = new FormData()
@@ -257,7 +270,7 @@ export default function OnboardingScreen() {
       await driverApi.updateProfile(fd)
       await goToTabs()
     } catch (err: any) {
-      Alert.alert('Error', err.response?.data?.message || 'Could not save bank details — you can add them later from your Profile.')
+      setStepError(err.response?.data?.message || 'Could not save bank details — you can add them later from your Profile.')
     } finally {
       setSaving(false)
     }
@@ -285,6 +298,12 @@ export default function OnboardingScreen() {
           {step === 'vehicle' && 'Take a photo of your NATIS registration certificate and we’ll fill in the details for you.'}
           {step === 'bank' && 'Add your bank details now and we can pay you as soon as you start driving — no waiting around after your first trip. You can always add this later from your Profile.'}
         </Text>
+
+        {!!stepError && (
+          <View style={styles.errorBanner}>
+            <Text style={styles.errorBannerText}>{stepError}</Text>
+          </View>
+        )}
 
         {step === 'license' ? (
           <>
@@ -340,7 +359,7 @@ export default function OnboardingScreen() {
             <TouchableOpacity style={styles.continueBtn} onPress={continueFromVehicle} disabled={saving}>
               {saving ? <ActivityIndicator color={COLORS.navy} /> : <Text style={styles.continueBtnText}>Continue</Text>}
             </TouchableOpacity>
-            <TouchableOpacity style={styles.backBtn} onPress={() => setStep('license')}>
+            <TouchableOpacity style={styles.backBtn} onPress={() => { setStepError(''); setStep('license') }}>
               <Text style={styles.backBtnText}>Back</Text>
             </TouchableOpacity>
           </>
@@ -396,4 +415,9 @@ const styles = StyleSheet.create({
   continueBtnText: { color: COLORS.navy, fontWeight: '800', fontSize: 16 },
   backBtn: { paddingVertical: 14, alignItems: 'center' },
   backBtnText: { color: COLORS.textSecondary, fontWeight: '600' },
+  errorBanner: {
+    backgroundColor: COLORS.dangerLight, borderRadius: 10, padding: 12,
+    borderWidth: 1, borderColor: 'rgba(239,68,68,0.25)', marginBottom: 16,
+  },
+  errorBannerText: { color: COLORS.danger, fontSize: 13, fontWeight: '600', lineHeight: 18 },
 })

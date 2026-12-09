@@ -2,6 +2,8 @@ import { useEffect } from 'react'
 import { Stack } from 'expo-router'
 import { useSegments, useRouter } from 'expo-router'
 import { AuthProvider, useAuth } from '../lib/auth'
+import { AlertProvider } from '../components/CustomAlert'
+import { ToastProvider } from '../components/Toast'
 import { ActivityIndicator, View } from 'react-native'
 import { COLORS } from '../constants'
 import { useFonts, PlayfairDisplay_700Bold } from '@expo-google-fonts/playfair-display'
@@ -48,7 +50,11 @@ function RootNavigator() {
 export default function RootLayout() {
   return (
     <AuthProvider>
-      <RootNavigator />
+      <AlertProvider>
+        <ToastProvider>
+          <RootNavigator />
+        </ToastProvider>
+      </AlertProvider>
     </AuthProvider>
   )
 }
