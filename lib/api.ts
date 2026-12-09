@@ -73,7 +73,11 @@ export const queueApi = {
   join: (data: { route_id: string; vehicle_id: string; slot_date: string; slot_time: string }) =>
     api.post('/trips/queue', data),
   // Cancel a queued trip to effectively leave the queue
-  cancelTrip: (tripId: string) => api.post(`/trips/${tripId}/cancel`),
+  // preview:true costs nothing and makes no changes — shows affected passengers
+  // and refund amount before the driver commits. reason is required unless
+  // previewing (backend rejects a real cancel with no reason).
+  cancelTrip: (tripId: string, body?: { reason?: string; preview?: boolean }) =>
+    api.post(`/trips/${tripId}/cancel`, body || {}),
   // Returns upcoming scheduled trips for this driver
   getMyQueue: () => api.get('/trips/queue/mine'),
   // Slot occupancy for a route + date

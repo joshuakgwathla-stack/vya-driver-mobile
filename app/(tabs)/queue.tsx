@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import {
   View, Text, StyleSheet, SafeAreaView, ScrollView,
-  TouchableOpacity, ActivityIndicator, Platform, Alert, RefreshControl, Modal,
+  TouchableOpacity, ActivityIndicator, Platform, Alert, RefreshControl, Modal, TextInput,
 } from 'react-native'
 import { useRouter } from 'expo-router'
 import { queueApi, routesApi, driverApi } from '../../lib/api'
@@ -41,6 +41,16 @@ export default function QueueScreen() {
   const [loadingOccupancy, setLoadingOccupancy] = useState(false)
   const [joining, setJoining] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+
+  // Cancel-trip state — the backend requires a reason (and shows it to affected
+  // passengers directly in their cancellation notification), but the app never
+  // collected one, so every cancel attempt failed outright. Fixed 2026-12-09.
+  const [cancelModalTripId, setCancelModalTripId] = useState<string | null>(null)
+  const [cancelPreview, setCancelPreview] = useState<any>(null)
+  const [loadingCancelPreview, setLoadingCancelPreview] = useState(false)
+  const [cancelReason, setCancelReason] = useState('')
+  const [cancelReasonOther, setCancelReasonOther] = useState('')
+  const [cancelling, setCancelling] = useState(false)
 
   // Standing orders state
   const [recurringSlots, setRecurringSlots] = useState<any[]>([])
@@ -177,20 +187,47 @@ export default function QueueScreen() {
     ])
   }
 
+  const CANCEL_REASONS = [
+    'Vehicle issue',
+    'Personal emergency',
+    'Weather / road conditions',
+    'No passengers booked',
+    'Other',
+  ]
+
   const handleLeave = async (tripId: string) => {
-    Alert.alert('Cancel Trip', 'Remove yourself from this slot?', [
-      { text: 'Keep', style: 'cancel' },
-      {
-        text: 'Cancel', style: 'destructive', onPress: async () => {
-          try {
-            await queueApi.cancelTrip(tripId)
-            await Promise.all([loadOccupancy(), loadMyQueue()])
-          } catch (err: any) {
-            Alert.alert('Error', err.response?.data?.message || 'Failed to cancel')
-          }
-        }
-      }
-    ])
+    setCancelModalTripId(tripId)
+    setCancelPreview(null)
+    setCancelReason('')
+    setCancelReasonOther('')
+    setLoadingCancelPreview(true)
+    try {
+      const { data } = await queueApi.cancelTrip(tripId, { preview: true })
+      setCancelPreview(data.data)
+    } catch (err: any) {
+      Alert.alert('Error', err.response?.data?.message || 'Could not load cancellation details')
+      setCancelModalTripId(null)
+    } finally {
+      setLoadingCancelPreview(false)
+    }
+  }
+
+  const confirmCancel = async () => {
+    const reason = cancelReason === 'Other' ? cancelReasonOther.trim() : cancelReason
+    if (!reason) {
+      Alert.alert('Reason required', 'Select a reason, or choose "Other" and describe it — passengers will see this.')
+      return
+    }
+    setCancelling(true)
+    try {
+      await queueApi.cancelTrip(cancelModalTripId!, { reason })
+      setCancelModalTripId(null)
+      await Promise.all([loadOccupancy(), loadMyQueue()])
+    } catch (err: any) {
+      Alert.alert('Error', err.response?.data?.message || 'Failed to cancel')
+    } finally {
+      setCancelling(false)
+    }
   }
 
   const getSlotInfo = (slot: string) => slotOccupancy.find((s: any) => s.slot_time === slot) || {}
@@ -546,6 +583,87 @@ export default function QueueScreen() {
           </ScrollView>
         </SafeAreaView>
       </Modal>
+
+      <Modal visible={!!cancelModalTripId} animationType="slide" presentationStyle="pageSheet" onRequestClose={() => setCancelModalTripId(null)}>
+        <SafeAreaView style={styles.modalSafe}>
+          <View style={styles.modalHeader}>
+            <Text style={styles.modalTitle}>Cancel Trip</Text>
+            <TouchableOpacity onPress={() => setCancelModalTripId(null)}>
+              <Text style={styles.modalClose}>✕</Text>
+            </TouchableOpacity>
+          </View>
+          <ScrollView contentContainerStyle={styles.modalScroll} showsVerticalScrollIndicator={false}>
+            {loadingCancelPreview ? (
+              <ActivityIndicator color={COLORS.gold} style={{ marginTop: 20 }} />
+            ) : (
+              <>
+                {cancelPreview && cancelPreview.passengers_affected > 0 ? (
+                  <View style={styles.cancelImpactBox}>
+                    <Text style={styles.cancelImpactTitle}>
+                      This affects {cancelPreview.passengers_affected} passenger{cancelPreview.passengers_affected === 1 ? '' : 's'}
+                    </Text>
+                    {cancelPreview.total_refund_amount > 0 && (
+                      <Text style={styles.cancelImpactSub}>
+                        R{Number(cancelPreview.total_refund_amount).toFixed(0)} will be refunded automatically
+                      </Text>
+                    )}
+                    {cancelPreview.bookings?.map((b: any) => (
+                      <Text key={b.id} style={styles.cancelImpactRow}>
+                        • {b.passenger_name} — {b.seats} seat{b.seats === 1 ? '' : 's'}
+                        {b.will_be_refunded ? ` (R${Number(b.amount_paid).toFixed(0)} refund)` : ''}
+                      </Text>
+                    ))}
+                  </View>
+                ) : (
+                  <View style={styles.cancelImpactBox}>
+                    <Text style={styles.cancelImpactTitle}>No passengers booked on this trip</Text>
+                  </View>
+                )}
+
+                <Text style={[styles.modalLabel, { marginTop: 18 }]}>Reason for cancelling</Text>
+                <Text style={styles.modalHint}>This is shared with any affected passengers.</Text>
+                <View style={[styles.pillRow, { flexWrap: 'wrap' }]}>
+                  {CANCEL_REASONS.map(r => (
+                    <TouchableOpacity
+                      key={r}
+                      style={[styles.pill, cancelReason === r && styles.pillActive]}
+                      onPress={() => setCancelReason(r)}
+                    >
+                      <Text style={[styles.pillText, cancelReason === r && styles.pillTextActive]}>{r}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+
+                {cancelReason === 'Other' && (
+                  <TextInput
+                    style={styles.cancelReasonInput}
+                    placeholder="Describe the reason"
+                    placeholderTextColor={COLORS.textMuted}
+                    value={cancelReasonOther}
+                    onChangeText={setCancelReasonOther}
+                    multiline
+                  />
+                )}
+
+                <TouchableOpacity
+                  style={[styles.saveRecurringBtn, { backgroundColor: COLORS.danger }, cancelling && { opacity: 0.6 }]}
+                  onPress={confirmCancel}
+                  disabled={cancelling}
+                  activeOpacity={0.85}
+                >
+                  {cancelling
+                    ? <ActivityIndicator color={COLORS.white} />
+                    : <Text style={[styles.saveRecurringBtnText, { color: COLORS.white }]}>Confirm Cancellation</Text>
+                  }
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.keepBtn} onPress={() => setCancelModalTripId(null)}>
+                  <Text style={styles.keepBtnText}>Keep this trip</Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
     </SafeAreaView>
   )
 }
@@ -730,4 +848,19 @@ const styles = StyleSheet.create({
     alignItems: 'center', marginTop: 24,
   },
   saveRecurringBtnText: { fontSize: 15, fontWeight: '900', color: COLORS.navy },
+
+  cancelImpactBox: {
+    backgroundColor: COLORS.dangerLight, borderRadius: 14, padding: 16,
+    borderWidth: 1, borderColor: 'rgba(239,68,68,0.25)',
+  },
+  cancelImpactTitle: { fontSize: 15, fontWeight: '800', color: COLORS.danger, marginBottom: 4 },
+  cancelImpactSub: { fontSize: 13, fontWeight: '600', color: COLORS.danger, marginBottom: 8 },
+  cancelImpactRow: { fontSize: 13, color: COLORS.text, marginTop: 2 },
+  cancelReasonInput: {
+    marginTop: 12, borderWidth: 1, borderColor: COLORS.border, borderRadius: 10,
+    paddingHorizontal: 14, paddingVertical: 12, fontSize: 14, color: COLORS.text,
+    minHeight: 70, textAlignVertical: 'top',
+  },
+  keepBtn: { paddingVertical: 14, alignItems: 'center' },
+  keepBtnText: { color: COLORS.textSecondary, fontWeight: '600' },
 })
