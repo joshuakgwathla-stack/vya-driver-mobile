@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
 import {
   View, Text, StyleSheet, SafeAreaView, ScrollView,
-  TouchableOpacity, ActivityIndicator, Platform, Alert, RefreshControl, Modal, TextInput,
+  TouchableOpacity, ActivityIndicator, Platform, RefreshControl, Modal, TextInput,
 } from 'react-native'
 import { useRouter } from 'expo-router'
 import { queueApi, routesApi, driverApi } from '../../lib/api'
+import { useAlert } from '../../components/CustomAlert'
+import { useToast } from '../../components/Toast'
 import { COLORS, TIME_SLOTS } from '../../constants'
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
@@ -30,6 +32,8 @@ function labelDate(d: Date) {
 
 export default function QueueScreen() {
   const router = useRouter()
+  const { alert } = useAlert()
+  const { toast } = useToast()
   const [routes, setRoutes] = useState<any[]>([])
   const [vehicles, setVehicles] = useState<any[]>([])
   const [selectedRoute, setSelectedRoute] = useState<any>(null)
@@ -41,6 +45,9 @@ export default function QueueScreen() {
   const [loadingOccupancy, setLoadingOccupancy] = useState(false)
   const [joining, setJoining] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [joinError, setJoinError] = useState('')
+  const [recurringError, setRecurringError] = useState('')
+  const [standingOrdersError, setStandingOrdersError] = useState('')
 
   // Cancel-trip state — the backend requires a reason (and shows it to affected
   // passengers directly in their cancellation notification), but the app never
@@ -51,6 +58,7 @@ export default function QueueScreen() {
   const [cancelReason, setCancelReason] = useState('')
   const [cancelReasonOther, setCancelReasonOther] = useState('')
   const [cancelling, setCancelling] = useState(false)
+  const [cancelError, setCancelError] = useState('')
 
   // Standing orders state
   const [recurringSlots, setRecurringSlots] = useState<any[]>([])
@@ -120,16 +128,18 @@ export default function QueueScreen() {
 
   const handleJoin = async () => {
     if (!selectedRoute || !selectedSlot) {
-      Alert.alert('Select a slot', 'Choose a route, date, and time slot first.')
+      setJoinError('Choose a route, date, and time slot first.')
       return
     }
     if (!selectedVehicle) {
-      Alert.alert('No vehicle', 'Add a vehicle on your Profile tab first.', [
+      // A real fork (go fix it vs. not) — stays a dialog, not an inline error.
+      alert('No vehicle', 'Add a vehicle on your Profile tab first.', [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Go to Profile', onPress: () => router.push('/profile') },
       ])
       return
     }
+    setJoinError('')
     setJoining(true)
     try {
       await queueApi.join({
@@ -138,19 +148,20 @@ export default function QueueScreen() {
         slot_date: formatDate(selectedDate),
         slot_time: selectedSlot,
       })
-      Alert.alert('Queued!', `You're set for ${selectedRoute.origin_city} → ${selectedRoute.destination_city} at ${selectedSlot}.`)
+      toast(`Queued for ${selectedRoute.origin_city} → ${selectedRoute.destination_city} at ${selectedSlot}`)
       await Promise.all([loadOccupancy(), loadMyQueue()])
       setSelectedSlot('')
     } catch (err: any) {
-      Alert.alert('Error', err.response?.data?.message || 'Could not join queue')
+      setJoinError(err.response?.data?.message || 'Could not join queue')
     } finally { setJoining(false) }
   }
 
   const handleSaveRecurring = async () => {
     if (!recurringRoute || !recurringVehicle || !recurringTime) {
-      Alert.alert('Incomplete', 'Select a route, vehicle, day and time slot.')
+      setRecurringError('Select a route, vehicle, day and time slot.')
       return
     }
+    setRecurringError('')
     setSavingRecurring(true)
     try {
       await queueApi.createRecurring({
@@ -163,24 +174,27 @@ export default function QueueScreen() {
       await loadRecurring()
       setShowRecurringModal(false)
       setRecurringTime('')
-      Alert.alert('Standing order set!', `Every ${DAY_FULL[recurringDay]} at ${recurringTime} on ${recurringRoute.origin_city} → ${recurringRoute.destination_city} has been reserved for the next 4 weeks.`)
+      toast(`Standing order set for every ${DAY_FULL[recurringDay]} at ${recurringTime}`)
     } catch (err: any) {
-      Alert.alert('Error', err.response?.data?.message || 'Could not create standing reservation')
+      setRecurringError(err.response?.data?.message || 'Could not create standing reservation')
     } finally {
       setSavingRecurring(false)
     }
   }
 
   const handleDeleteRecurring = (id: string, label: string) => {
-    Alert.alert('Cancel Standing Order', `Stop auto-queuing for ${label}?`, [
+    // Removing a standing order affects future weeks silently if missed —
+    // worth the one confirm tap, unlike a simple undoable list-item delete.
+    alert('Cancel Standing Order', `Stop auto-queuing for ${label}?`, [
       { text: 'Keep', style: 'cancel' },
       {
         text: 'Cancel Order', style: 'destructive', onPress: async () => {
           try {
             await queueApi.deleteRecurring(id)
             await loadRecurring()
+            setStandingOrdersError('')
           } catch (err: any) {
-            Alert.alert('Error', err.response?.data?.message || 'Failed to cancel')
+            setStandingOrdersError(err.response?.data?.message || 'Failed to cancel')
           }
         }
       }
@@ -200,13 +214,15 @@ export default function QueueScreen() {
     setCancelPreview(null)
     setCancelReason('')
     setCancelReasonOther('')
+    setCancelError('')
     setLoadingCancelPreview(true)
     try {
       const { data } = await queueApi.cancelTrip(tripId, { preview: true })
       setCancelPreview(data.data)
     } catch (err: any) {
-      Alert.alert('Error', err.response?.data?.message || 'Could not load cancellation details')
-      setCancelModalTripId(null)
+      // Keep the modal open and let them read the error / dismiss themselves,
+      // rather than closing it out from under them.
+      setCancelError(err.response?.data?.message || 'Could not load cancellation details')
     } finally {
       setLoadingCancelPreview(false)
     }
@@ -215,16 +231,17 @@ export default function QueueScreen() {
   const confirmCancel = async () => {
     const reason = cancelReason === 'Other' ? cancelReasonOther.trim() : cancelReason
     if (!reason) {
-      Alert.alert('Reason required', 'Select a reason, or choose "Other" and describe it — passengers will see this.')
+      setCancelError('Select a reason, or choose "Other" and describe it — passengers will see this.')
       return
     }
+    setCancelError('')
     setCancelling(true)
     try {
       await queueApi.cancelTrip(cancelModalTripId!, { reason })
       setCancelModalTripId(null)
       await Promise.all([loadOccupancy(), loadMyQueue()])
     } catch (err: any) {
-      Alert.alert('Error', err.response?.data?.message || 'Failed to cancel')
+      setCancelError(err.response?.data?.message || 'Failed to cancel')
     } finally {
       setCancelling(false)
     }
@@ -396,10 +413,15 @@ export default function QueueScreen() {
         <View style={styles.section}>
           <View style={styles.sectionLabelRow}>
             <Text style={styles.sectionLabel}>Standing Orders</Text>
-            <TouchableOpacity style={styles.addRecurringBtn} onPress={() => setShowRecurringModal(true)}>
+            <TouchableOpacity style={styles.addRecurringBtn} onPress={() => { setRecurringError(''); setShowRecurringModal(true) }}>
               <Text style={styles.addRecurringBtnText}>+ Add</Text>
             </TouchableOpacity>
           </View>
+          {!!standingOrdersError && (
+            <View style={styles.inlineErrorBanner}>
+              <Text style={styles.inlineErrorText}>{standingOrdersError}</Text>
+            </View>
+          )}
           {recurringSlots.length === 0 ? (
             <View style={styles.recurringEmpty}>
               <Text style={styles.recurringEmptyText}>No standing orders yet. Add one to auto-queue every week.</Text>
@@ -458,6 +480,12 @@ export default function QueueScreen() {
         )}
       </ScrollView>
 
+      {!!joinError && (
+        <View style={[styles.inlineErrorBanner, { marginHorizontal: 16 }]}>
+          <Text style={styles.inlineErrorText}>{joinError}</Text>
+        </View>
+      )}
+
       {/* Sticky join bar */}
       {canJoin && (
         <View style={styles.joinBar}>
@@ -500,6 +528,12 @@ export default function QueueScreen() {
             <Text style={styles.modalHint}>
               A standing order auto-queues you on this route every week — no manual re-queuing needed.
             </Text>
+
+            {!!recurringError && (
+              <View style={styles.inlineErrorBanner}>
+                <Text style={styles.inlineErrorText}>{recurringError}</Text>
+              </View>
+            )}
 
             {/* Route */}
             <Text style={styles.modalLabel}>Route</Text>
@@ -593,11 +627,24 @@ export default function QueueScreen() {
             </TouchableOpacity>
           </View>
           <ScrollView contentContainerStyle={styles.modalScroll} showsVerticalScrollIndicator={false}>
+            {!!cancelError && (
+              <View style={styles.inlineErrorBanner}>
+                <Text style={styles.inlineErrorText}>{cancelError}</Text>
+              </View>
+            )}
+
             {loadingCancelPreview ? (
               <ActivityIndicator color={COLORS.gold} style={{ marginTop: 20 }} />
+            ) : !cancelPreview ? (
+              // Preview failed to load (cancelError above explains why) — nothing
+              // reliable to show, so just let them back out rather than guessing
+              // at impact with no data.
+              <TouchableOpacity style={styles.keepBtn} onPress={() => setCancelModalTripId(null)}>
+                <Text style={styles.keepBtnText}>Close</Text>
+              </TouchableOpacity>
             ) : (
               <>
-                {cancelPreview && cancelPreview.passengers_affected > 0 ? (
+                {cancelPreview.passengers_affected > 0 ? (
                   <View style={styles.cancelImpactBox}>
                     <Text style={styles.cancelImpactTitle}>
                       This affects {cancelPreview.passengers_affected} passenger{cancelPreview.passengers_affected === 1 ? '' : 's'}
@@ -627,7 +674,7 @@ export default function QueueScreen() {
                     <TouchableOpacity
                       key={r}
                       style={[styles.pill, cancelReason === r && styles.pillActive]}
-                      onPress={() => setCancelReason(r)}
+                      onPress={() => { setCancelError(''); setCancelReason(r) }}
                     >
                       <Text style={[styles.pillText, cancelReason === r && styles.pillTextActive]}>{r}</Text>
                     </TouchableOpacity>
@@ -863,4 +910,9 @@ const styles = StyleSheet.create({
   },
   keepBtn: { paddingVertical: 14, alignItems: 'center' },
   keepBtnText: { color: COLORS.textSecondary, fontWeight: '600' },
+  inlineErrorBanner: {
+    backgroundColor: COLORS.dangerLight, borderRadius: 10, padding: 12,
+    borderWidth: 1, borderColor: 'rgba(239,68,68,0.25)', marginBottom: 12,
+  },
+  inlineErrorText: { color: COLORS.danger, fontSize: 13, fontWeight: '600', lineHeight: 18 },
 })
